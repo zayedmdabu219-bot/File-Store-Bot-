@@ -3,12 +3,14 @@ import os
 import logging
 import random
 import string
+import asyncio
 from dotenv import load_dotenv
 from pyrogram import Client, filters, enums
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, CallbackQuery
 from pymongo import MongoClient
 from flask import Flask
 from threading import Thread
+from datetime import datetime, timedelta, timezone
 
 # --- Flask Web Server ---
 flask_app = Flask(__name__)
@@ -18,7 +20,6 @@ def index():
     return "Bot is alive!", 200
 
 def run_flask():
-    # Render-এর Port Environment Variable থেকে নেওয়া
     port = int(os.environ.get('PORT', 8080))
     flask_app.run(host='0.0.0.0', port=port)
 
@@ -54,7 +55,12 @@ except Exception as e:
 
 
 # --- Pyrogram Client ---
-app = Client("FileLinkBot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
+app = Client(
+    "FileLinkBot",
+    api_id=API_ID,
+    api_hash=API_HASH,
+    bot_token=BOT_TOKEN
+)
 
 
 # --- Helper Functions ---
@@ -75,6 +81,60 @@ async def get_bot_mode() -> str:
     return "public"
 
 
+# --- Auto Delete Function ---
+async def auto_delete_messages(chat_id, message_ids, delete_at):
+    try:
+        now = datetime.now(timezone.utc)
+        delay = (delete_at - now).total_seconds()
+
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+        try:
+            await app.delete_messages(
+                chat_id=chat_id,
+                message_ids=message_ids
+            )
+            logging.info(f"Auto delete successful: {message_ids}")
+
+        except Exception as e:
+            logging.error(f"Auto delete error: {e}")
+
+    except Exception as e:
+        logging.error(f"Auto delete task error: {e}")
+
+
+# --- Restore Auto Delete Tasks After Restart ---
+async def restore_auto_delete_tasks():
+    try:
+        now = datetime.now(timezone.utc)
+
+        pending_messages = list(
+            db['auto_delete'].find({})
+        )
+
+        for record in pending_messages:
+            delete_at = record['delete_at']
+
+            if delete_at.tzinfo is None:
+                delete_at = delete_at.replace(tzinfo=timezone.utc)
+
+            asyncio.create_task(
+                auto_delete_messages(
+                    record['chat_id'],
+                    record['message_ids'],
+                    delete_at
+                )
+            )
+
+        logging.info(
+            f"Restored {len(pending_messages)} auto delete tasks."
+        )
+
+    except Exception as e:
+        logging.error(f"Restore auto delete error: {e}")
+
+
 # --- Bot Command Handlers ---
 
 @app.on_message(filters.command("start") & filters.private)
@@ -87,14 +147,57 @@ async def start_handler(client: Client, message: Message):
 
         if file_record:
             try:
-                await client.copy_message(
+                warning_msg = await message.reply(
+                    "⚠️ **অটো ডিলিট সতর্কবার্তা!**\n\n"
+                    "এই ভিডিওটি ১০ মিনিট পর স্বয়ংক্রিয়ভাবে ডিলিট হয়ে যাবে।\n\n"
+                    "প্রয়োজন হলে নির্ধারিত সময়ের মধ্যেই দেখে নিন।"
+                )
+
+                video_msg = await client.copy_message(
                     chat_id=message.from_user.id,
                     from_chat_id=LOG_CHANNEL,
-                    message_id=file_record['message_id']
+                    message_id=file_record['message_id'],
+                    protect_content=True
                 )
+
+                delete_at = datetime.now(timezone.utc) + timedelta(minutes=10)
+
+                delete_record = {
+                    "chat_id": message.from_user.id,
+                    "message_ids": [
+                        warning_msg.id,
+                        video_msg.id
+                    ],
+                    "delete_at": delete_at
+                }
+
+                result = db['auto_delete'].insert_one(delete_record)
+
+                asyncio.create_task(
+                    auto_delete_messages(
+                        message.from_user.id,
+                        [warning_msg.id, video_msg.id],
+                        delete_at
+                    )
+                )
+
+                # Delete database record after scheduled deletion
+                async def cleanup_record():
+                    delay = max(
+                        0,
+                        (delete_at - datetime.now(timezone.utc)).total_seconds()
+                    )
+                    await asyncio.sleep(delay + 5)
+                    db['auto_delete'].delete_one(
+                        {"_id": result.inserted_id}
+                    )
+
+                asyncio.create_task(cleanup_record())
+
             except Exception as e:
                 await message.reply(
-                    f"❌ দুঃখিত! ফাইল পাঠানোর সময় একটি সমস্যা হয়েছে।\n`Error: {e}`"
+                    f"❌ দুঃখিত! ফাইল পাঠানোর সময় একটি সমস্যা হয়েছে।\n"
+                    f"`Error: {e}`"
                 )
         else:
             await message.reply(
@@ -108,7 +211,10 @@ async def start_handler(client: Client, message: Message):
         )
 
 
-@app.on_message(filters.private & (filters.document | filters.video | filters.photo | filters.audio))
+@app.on_message(
+    filters.private &
+    (filters.document | filters.video | filters.photo | filters.audio)
+)
 async def file_handler(client: Client, message: Message):
 
     bot_mode = await get_bot_mode()
@@ -244,7 +350,6 @@ if __name__ == "__main__":
             "সতর্কতা: ADMIN_IDS সেট করা হয়নি। Settings কমান্ড কাজ করবে না।"
         )
 
-    # Flask Server আলাদা Thread-এ চালু করা
     logging.info("Flask Web Server চালু হচ্ছে...")
 
     flask_thread = Thread(target=run_flask)
@@ -252,7 +357,17 @@ if __name__ == "__main__":
 
     logging.info("বট চালু হচ্ছে...")
 
-    app.run()
+    async def main():
+        await app.start()
+
+        await restore_auto_delete_tasks()
+
+        logging.info("Bot started successfully!")
+
+        await asyncio.Event().wait()
+
+    app.run(main())
+
 
     logging.info("বট বন্ধ হয়েছে।")
     
